@@ -1079,4 +1079,140 @@ describe("MessageModel", () => {
       );
     });
   });
+
+  describe("updateContent", () => {
+    test("replaces JSONB content and bumps updatedAt", async ({
+      makeUser,
+      makeOrganization,
+      makeAgent,
+    }) => {
+      const user = await makeUser();
+      const org = await makeOrganization();
+      const agent = await makeAgent({
+        name: "Update Content Agent",
+        teams: [],
+      });
+
+      const conversation = await ConversationModel.create({
+        userId: user.id,
+        organizationId: org.id,
+        agentId: agent.id,
+        title: "updateContent test",
+        selectedModel: "claude-3-haiku-20240307",
+      });
+
+      const initialContent = {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-archestra__some_tool",
+            toolCallId: "call-1",
+            state: "approval-requested",
+          },
+        ],
+      };
+
+      const created = await MessageModel.create({
+        conversationId: conversation.id,
+        role: "assistant",
+        content: initialContent,
+      });
+
+      // Small delay so updatedAt comparison is meaningful.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const resolvedContent = {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-archestra__some_tool",
+            toolCallId: "call-1",
+            state: "output-available",
+            output: { ok: true },
+          },
+        ],
+      };
+
+      const updated = await MessageModel.updateContent(
+        created.id,
+        resolvedContent,
+      );
+
+      expect(updated.id).toBe(created.id);
+      expect(updated.content).toEqual(resolvedContent);
+      // create() leaves updatedAt null (the column has no defaultNow); the
+      // value is what we set it to, so it must be a Date strictly after the
+      // row's createdAt.
+      expect(updated.updatedAt).not.toBeNull();
+      expect(updated.updatedAt?.getTime()).toBeGreaterThanOrEqual(
+        created.createdAt.getTime(),
+      );
+
+      // Verify by re-fetching from the DB.
+      const reloaded = await MessageModel.findById(created.id);
+      expect(reloaded?.content).toEqual(resolvedContent);
+    });
+
+    test("bumps the parent conversation's updatedAt", async ({
+      makeUser,
+      makeOrganization,
+      makeAgent,
+    }) => {
+      const user = await makeUser();
+      const org = await makeOrganization();
+      const agent = await makeAgent({
+        name: "Update Content Touch Agent",
+        teams: [],
+      });
+
+      const conversation = await ConversationModel.create({
+        userId: user.id,
+        organizationId: org.id,
+        agentId: agent.id,
+        title: "updateContent touchConversation test",
+        selectedModel: "claude-3-haiku-20240307",
+      });
+
+      const message = await MessageModel.create({
+        conversationId: conversation.id,
+        role: "assistant",
+        content: { id: "m-1", role: "assistant", parts: [] },
+      });
+
+      const [conversationBefore] = await db
+        .select()
+        .from(schema.conversationsTable)
+        .where(eq(schema.conversationsTable.id, conversation.id));
+
+      // Small delay so the timestamp comparison is meaningful.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await MessageModel.updateContent(message.id, {
+        id: "m-1",
+        role: "assistant",
+        parts: [{ type: "text", text: "updated" }],
+      });
+
+      const [conversationAfter] = await db
+        .select()
+        .from(schema.conversationsTable)
+        .where(eq(schema.conversationsTable.id, conversation.id));
+
+      expect(conversationAfter.updatedAt.getTime()).toBeGreaterThan(
+        conversationBefore.updatedAt.getTime(),
+      );
+    });
+
+    test("throws when the message id does not exist", async () => {
+      await expect(
+        MessageModel.updateContent("00000000-0000-0000-0000-000000000000", {
+          id: "x",
+          role: "assistant",
+          parts: [],
+        }),
+      ).rejects.toThrow(/Message not found/);
+    });
+  });
 });

@@ -196,6 +196,189 @@ describe("getMessagesNotYetPersisted", () => {
   });
 });
 
+describe("hasResolvedApprovalState", () => {
+  it("detects approval-requested → output-available transition", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "output-available",
+          output: { ok: true },
+        },
+      ],
+    );
+    expect(result).toBe(true);
+  });
+
+  it("detects approval-requested → output-denied transition", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "output-denied",
+        },
+      ],
+    );
+    expect(result).toBe(true);
+  });
+
+  it("detects approval-requested → output-error transition", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "output-error",
+        },
+      ],
+    );
+    expect(result).toBe(true);
+  });
+
+  it("detects approval-requested → approval-responded transition", () => {
+    // approval-responded is the AI SDK's intermediate client-side state that
+    // can occasionally land in the server's onFinish payload if the tool
+    // result hasn't been emitted yet. Treating it as a resolved state is a
+    // safety net — the bug fires when stale approval-requested survives in
+    // the DB, and approval-responded is no longer that.
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-responded",
+        },
+      ],
+    );
+    expect(result).toBe(true);
+  });
+
+  it("returns false when the approval is still pending", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+    );
+    expect(result).toBe(false);
+  });
+
+  it("returns false when the DB has no approval-requested parts", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "output-available",
+          output: { ok: true },
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "output-available",
+          output: { ok: true },
+        },
+      ],
+    );
+    expect(result).toBe(false);
+  });
+
+  it("returns false when the toolCallId does not match", () => {
+    const result = __test.hasResolvedApprovalState(
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-1",
+          state: "approval-requested",
+        },
+      ],
+      [
+        {
+          type: "tool-archestra__some_tool",
+          toolCallId: "call-different",
+          state: "output-available",
+          output: { ok: true },
+        },
+      ],
+    );
+    expect(result).toBe(false);
+  });
+
+  it("ignores parts without a toolCallId", () => {
+    const result = __test.hasResolvedApprovalState(
+      [{ type: "text", text: "thinking..." }],
+      [{ type: "text", text: "thinking..." }],
+    );
+    expect(result).toBe(false);
+  });
+});
+
+describe("getMessageParts", () => {
+  it("returns the parts array when content is a well-formed message", () => {
+    const parts = __test.getMessageParts({
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "hi" }],
+    });
+    expect(parts).toEqual([{ type: "text", text: "hi" }]);
+  });
+
+  it("returns an empty array for null / non-object content", () => {
+    expect(__test.getMessageParts(null)).toEqual([]);
+    expect(__test.getMessageParts("not an object")).toEqual([]);
+    expect(__test.getMessageParts(42)).toEqual([]);
+  });
+
+  it("returns an empty array when parts is missing or not an array", () => {
+    expect(__test.getMessageParts({ id: "x", role: "assistant" })).toEqual([]);
+    expect(
+      __test.getMessageParts({ id: "x", role: "assistant", parts: "oops" }),
+    ).toEqual([]);
+  });
+});
+
 describe("extractFirstMessages", () => {
   it("extracts first user message from parts", () => {
     const messages = [

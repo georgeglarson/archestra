@@ -1961,6 +1961,28 @@ async function persistNewMessages(
     const existingMessages =
       await MessageModel.findByConversation(conversationId);
     const uiMessages = messages as ChatMessage[];
+
+    // Persist any in-place updates to existing messages whose tool-call parts
+    // resolved out of approval-requested (user approved or declined an MCP
+    // tool). The AI SDK mutates the assistant message in place rather than
+    // emitting a new one, so getMessagesNotYetPersisted's ID-based filter
+    // would drop the resolved version and leave the stale approval-requested
+    // state in the DB — that is the bug behind #4030.
+    //
+    // Only `onFinish` carries the AI SDK's resolved `finalMessages`; the four
+    // other call sites (earlyUserMsg / onStreamError / onExecuteError /
+    // onError) pass the raw incoming `messages` array, which still has the
+    // pre-resolution state. Running there would be a structural no-op rather
+    // than a safety bug. Tool-execution errors that fire `onError` between
+    // approval and continuation are a known gap — addressing them needs a
+    // separate change to thread the resolved messages through error paths.
+    if (context === "onFinish") {
+      await persistResolvedApprovalMessages({
+        existingMessages,
+        uiMessages,
+      });
+    }
+
     const newMessages = getMessagesNotYetPersisted({
       existingMessages,
       uiMessages,
@@ -2053,6 +2075,128 @@ function getSerializableChatError(error: ChatErrorResponse): ChatErrorResponse {
   } catch {
     return getMinimalFrontendError(error);
   }
+}
+
+/**
+ * Update existing DB messages whose tool-call parts have transitioned out of
+ * the approval-requested state. The AI SDK mutates the original assistant
+ * message in place after the user approves or declines an MCP tool call —
+ * the part state changes from "approval-requested" to "output-available" /
+ * "output-denied" / "output-error" / "approval-responded", and tool-result
+ * parts may be appended. Without this update, getMessagesNotYetPersisted's
+ * ID-based filter discards the resolved version and the stale
+ * approval-requested state survives in the DB, causing the UI to re-render
+ * the approval form on refresh (#4030).
+ *
+ * Detection is by explicit state transition rather than parts-count delta —
+ * a part can resolve in place without the count changing.
+ *
+ * SDK behaviour reference (ai@6.0.90): the second request's stream processes
+ * `tool-output-available` events via `updateToolPart`, which mutates the
+ * existing tool-call part in place by matching `toolCallId` and replacing
+ * `state`. The same `originalMessages` parameter passed to
+ * `createUIMessageStream` (above) is what causes `finalMessages` in
+ * `onFinish` to reuse the original assistant message id and toolCallId.
+ * `addToolApprovalResponse` produces a transient `approval-responded` state
+ * client-side; in normal flow it's superseded by `output-available` before
+ * `onFinish` fires, but the heuristic accepts it too as a safety net for
+ * cases where the continuation stream completes before the tool result
+ * lands.
+ */
+async function persistResolvedApprovalMessages(params: {
+  existingMessages: Array<{ id: string; content: unknown }>;
+  uiMessages: ChatMessage[];
+}): Promise<void> {
+  // Index existing messages by both DB UUID and AI SDK content-id so the
+  // lookup matches whichever id form the incoming useChat thread carries.
+  const existingById = new Map<string, { id: string; content: unknown }>();
+  for (const msg of params.existingMessages) {
+    existingById.set(msg.id, msg);
+    const contentId =
+      typeof msg.content === "object" &&
+      msg.content !== null &&
+      "id" in msg.content &&
+      typeof msg.content.id === "string"
+        ? msg.content.id
+        : null;
+    if (contentId) {
+      existingById.set(contentId, msg);
+    }
+  }
+
+  for (const uiMsg of params.uiMessages) {
+    if (!uiMsg.id || typeof uiMsg.id !== "string") continue;
+    const existing = existingById.get(uiMsg.id);
+    if (!existing) continue;
+
+    const dbParts = getMessageParts(existing.content);
+    const incomingParts = uiMsg.parts ?? [];
+    if (!hasResolvedApprovalState(dbParts, incomingParts)) continue;
+
+    const [normalized] = normalizeChatMessages([uiMsg]);
+    if (!normalized) continue;
+
+    try {
+      await MessageModel.updateContent(existing.id, normalized);
+      logger.info(
+        { messageId: existing.id },
+        "[Chat] Persisted resolved approval state for existing message",
+      );
+    } catch (error) {
+      // Don't fail the whole onFinish persistence if a single update fails —
+      // the new-message insert path still runs after this and is the more
+      // critical write. Logged at error level (not warn) because a failure
+      // here means the approval-resolution bug-fix didn't apply for this
+      // message; on-call should see it.
+      logger.error(
+        { error, messageId: existing.id },
+        "[Chat] Failed to persist resolved approval state for existing message",
+      );
+    }
+  }
+}
+
+function getMessageParts(content: unknown): ChatMessagePart[] {
+  if (
+    typeof content === "object" &&
+    content !== null &&
+    "parts" in content &&
+    Array.isArray((content as { parts?: unknown }).parts)
+  ) {
+    return (content as { parts: ChatMessagePart[] }).parts;
+  }
+  return [];
+}
+
+function hasResolvedApprovalState(
+  dbParts: ChatMessagePart[],
+  incomingParts: ChatMessagePart[],
+): boolean {
+  const incomingByToolCallId = new Map<string, ChatMessagePart>();
+  for (const part of incomingParts) {
+    if (typeof part.toolCallId === "string") {
+      incomingByToolCallId.set(part.toolCallId, part);
+    }
+  }
+
+  for (const dbPart of dbParts) {
+    if (typeof dbPart.toolCallId !== "string") continue;
+    if (dbPart.state !== "approval-requested") continue;
+
+    const incomingPart = incomingByToolCallId.get(dbPart.toolCallId);
+    if (!incomingPart) continue;
+
+    if (
+      incomingPart.state === "output-available" ||
+      incomingPart.state === "output-denied" ||
+      incomingPart.state === "output-error" ||
+      incomingPart.state === "approval-responded"
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function getMessagesNotYetPersisted(params: {
@@ -2268,6 +2412,10 @@ async function validateChatApiKeyAccess(
 export const __test = {
   getMessagesNotYetPersisted,
   prepareMessagesForProvider,
+  hasResolvedApprovalState,
+  getMessageParts,
+  persistResolvedApprovalMessages,
+  persistNewMessages,
 };
 
 export default chatRoutes;

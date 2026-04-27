@@ -105,6 +105,36 @@ class MessageModel {
     return MessageModel.findByContentId(id);
   }
 
+  /**
+   * Replace a message's full content (JSONB column). Used when an existing
+   * assistant message gains resolved tool-call state after the user
+   * approves or declines an MCP approval — see persistResolvedApprovalMessages
+   * in routes/chat/routes.ts. Different from updateTextPart, which only
+   * mutates a single text part by index.
+   */
+  static async updateContent(
+    messageId: string,
+    content: unknown,
+  ): Promise<Message> {
+    const [updatedMessage] = await db
+      .update(schema.messagesTable)
+      .set({ content, updatedAt: new Date() })
+      .where(eq(schema.messagesTable.id, messageId))
+      .returning();
+
+    if (!updatedMessage) {
+      throw new Error(`Message not found: ${messageId}`);
+    }
+
+    // Bump the conversation's updatedAt so it sorts to the top, matching
+    // the contract in create() and bulkCreate(). Without this, resolving
+    // an MCP approval on an existing message wouldn't refresh sidebar
+    // ordering even though the conversation's latest activity changed.
+    await MessageModel.touchConversation(updatedMessage.conversationId);
+
+    return updatedMessage;
+  }
+
   static async updateTextPart(
     messageId: string,
     partIndex: number,
